@@ -87,4 +87,7 @@ def who(blob: bytes | None) -> Who | None:
     rt = _find(data, "refresh_token")
     if rt:
         keys.append("rt:" + _digest(rt))
+    if not email:
+        e = data.get("id_token_email") if isinstance(data, dict) else None      # agy's own token file keeps the e-mail beside the token
+        email = e if isinstance(e, str) else ""
     return Who(tuple(keys), email) if keys else None

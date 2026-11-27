@@ -8,9 +8,11 @@ Windows: advapi32 CredReadW / CredWriteW (Generic), the bytes copied as they are
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 from claude_swap import spawn
 
@@ -152,9 +154,59 @@ class WinStore:
             raise SecretError(f"credential manager delete refused ({c.get_last_error()})")
 
 
+def live_file() -> Path:
+    """Where agy keeps its login when the OS store does not take it (its own fallback: a write to the keychain failed,
+    or it is a headless host). Same place on every system."""
+    return Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+
+class LiveFileFallback:
+    """The live agy login is the OS-store item when there is one, else agy's own token file. Everything else (the stored
+    copies) stays in the OS store. Read: store first, file second (agy's own order). Write: where the live login is now
+    (a store item stays in the store, no item means the file) — never both, so agy keeps reading the same place.
+    The file is replaced whole (temp file next to it, owner-only, then renamed); values are never printed."""
+
+    def __init__(self, inner, path: Path | None = None):
+        self._in = inner
+        self._path = path or live_file()
+
+    def _is_live(self, service: str, account: str) -> bool:
+        return (service, account) == (LIVE_SERVICE, LIVE_ACCOUNT)
+
+    def get(self, service: str, account: str) -> bytes | None:
+        value = self._in.get(service, account)
+        if value is not None or not self._is_live(service, account):
+            return value
+        try:
+            data = self._path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise SecretError("agy's token file could not be read") from None
+        return data or None
+
+    def put(self, service: str, account: str, value: bytes) -> None:
+        if not self._is_live(service, account) or self._in.get(service, account) is not None:
+            return self._in.put(service, account, value)
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_name(self._path.name + ".cswaps-tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(value)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._path)
+        except OSError:
+            raise SecretError("agy's token file could not be written") from None
+
+    def delete(self, service: str, account: str) -> None:
+        return self._in.delete(service, account)     # the live login is never deleted by cswaps; only stored copies
+
+
 def store():
     if sys.platform == "darwin":
-        return MacStore()
+        return LiveFileFallback(MacStore())
     if sys.platform == "win32":
-        return WinStore()
+        return LiveFileFallback(WinStore())
     raise SecretError("agy accounts are not supported on this system yet")

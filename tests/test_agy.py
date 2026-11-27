@@ -234,6 +234,74 @@ class AgyServiceTest(unittest.TestCase):
         self.assertIsNone(service.running_agy(run=lambda *a, **k: F()))
 
 
+def filelogin(email, rt, access="a"):
+    """agy's own token file: no id_token, the e-mail beside the token."""
+    return json.dumps({"auth_method": "oauth", "id_token_email": email, "token": {"access_token": access, "token_type": "Bearer", "refresh_token": rt, "expiry": "x", "expires_in": 3599}}).encode()
+
+
+class LiveFileTest(unittest.TestCase):
+    """The live agy login in agy's own file (no keychain item): save, A -> B -> A, and the file's shape and mode."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.path = self.dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        self.path.parent.mkdir(parents=True)
+        self.inner = FakeStore()                       # the OS store: no live item
+        self.st = secret.LiveFileFallback(self.inner, self.path)
+        self.folder = self.dir / "slots"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_save_and_round_trip_with_the_file(self):
+        fa, fb = filelogin("a@example.com", "rtA"), filelogin("b@example.com", "rtB")
+        self.path.write_bytes(fa)
+        a = service.add_current(st=self.st, folder=self.folder)
+        self.assertEqual(a.label, "a@example.com")      # the file's own e-mail field
+        self.path.write_bytes(fb)
+        b = service.add_current(st=self.st, folder=self.folder)
+        self.assertEqual((a.number, b.number), (1, 2))
+        self.assertTrue(service.rows(st=self.st, folder=self.folder)[1].active)
+        service.switch("1", st=self.st, folder=self.folder, running=idle)
+        self.assertEqual(self.path.read_bytes(), fa)
+        service.switch("2", st=self.st, folder=self.folder, running=idle)
+        self.assertEqual(self.path.read_bytes(), fb)
+        service.switch("1", st=self.st, folder=self.folder, running=idle)
+        self.assertEqual(self.path.read_bytes(), fa)
+        self.assertNotIn((secret.LIVE_SERVICE, secret.LIVE_ACCOUNT), self.inner.d)      # the store never got a live item
+        if os.name == "posix":
+            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([p.name for p in self.path.parent.iterdir()], [self.path.name])   # no temp file left
+
+    def test_a_store_item_wins_and_is_written_in_place(self):
+        self.path.write_bytes(filelogin("f@example.com", "rtF"))
+        self.inner.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = A1
+        self.assertEqual(self.st.get(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT), A1)
+        self.st.put(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT, B1)
+        self.assertEqual(self.inner.live, B1)
+        self.assertEqual(self.path.read_bytes(), filelogin("f@example.com", "rtF"))      # the file was not touched
+
+    def test_no_item_and_no_file_is_no_login(self):
+        self.assertIsNone(self.st.get(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT))
+        with self.assertRaises(service.AgyError):
+            service.add_current(st=self.st, folder=self.folder)
+        self.st.put("cswaps-agy", "x", b"v")             # stored copies always go to the store
+        self.assertEqual(self.inner.d[("cswaps-agy", "x")], b"v")
+        self.assertFalse(self.path.exists())
+
+    def test_unwritable_file_fails_clean_and_old_login_stays(self):
+        fa, fb = filelogin("a@example.com", "rtA"), filelogin("b@example.com", "rtB")
+        self.path.write_bytes(fa)
+        service.add_current(st=self.st, folder=self.folder)
+        self.path.write_bytes(fb)
+        service.add_current(st=self.st, folder=self.folder)
+        with mock.patch.object(secret.os, "replace", side_effect=OSError("denied")):
+            with self.assertRaises(service.AgyError):
+                service.switch("1", st=self.st, folder=self.folder, running=idle)
+        self.assertEqual(self.path.read_bytes(), fb)
+
+
 class MacStoreTest(unittest.TestCase):
     def test_write_goes_through_stdin_never_argv(self):
         seen = []
