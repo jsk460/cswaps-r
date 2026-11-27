@@ -183,6 +183,20 @@ class AgyServiceTest(unittest.TestCase):
         rows = service.rows(st=st, folder=self.folder)
         self.assertEqual([r.slot_id for r in rows if r.active], [a.slot_id])
 
+    def test_many_relogins_keep_the_account_key(self):
+        st = FakeStore(A1)
+        a = service.add_current(st=st, folder=self.folder)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = B1
+        service.add_current(st=st, folder=self.folder)
+        for i in range(8):                                          # A logs in again and again, switching each time
+            service.switch("1", st=st, folder=self.folder, running=idle)
+            st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = login("111", "a@example.com", f"rtA{i}")
+            service.switch("2", st=st, folder=self.folder, running=idle)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = login("111", "a@example.com", "fresh")
+        self.assertEqual([r.slot_id for r in service.rows(st=st, folder=self.folder) if r.active], [a.slot_id])
+        who = json.loads((self.folder / "slots.json").read_text(encoding="utf-8"))["slots"][0]["who"]
+        self.assertTrue(any(k.startswith("sub:") for k in who) and len(who) <= 5)
+
     def test_no_live_login_refused(self):
         st = FakeStore(A1)
         service.add_current(st=st, folder=self.folder)

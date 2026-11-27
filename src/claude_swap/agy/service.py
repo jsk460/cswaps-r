@@ -95,6 +95,14 @@ def _live(st) -> bytes | None:
     return st.get(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)
 
 
+def _merge_keys(old: list[str], new) -> list[str]:
+    """A slot's keys after it is saved again: every account key (sub:) kept, the newest refresh-token keys (rt:) kept, at most 4."""
+    keys = [k for k in old if k not in new] + [k for k in new]
+    subs = [k for k in keys if k.startswith("sub:")]
+    rts = [k for k in keys if not k.startswith("sub:")][-4:]
+    return subs + rts
+
+
 def _hits(slots: list[dict], who) -> list[dict]:
     return [] if who is None else [s for s in slots if set(s["who"]) & set(who.keys)]
 
@@ -135,7 +143,7 @@ def add_current(*, st=None, folder: Path | None = None) -> Row:
         hit = {"id": _rand.token_hex(6), "who": list(who.keys), "label": who.email, "added_at": time.time()}
         slots.append(hit)
     else:
-        hit["who"] = sorted(set(hit["who"]) | set(who.keys))[:6]
+        hit["who"] = _merge_keys(hit["who"], who.keys)
         if who.email and not hit["label"]:
             hit["label"] = who.email
     _put_checked(st, secret.SLOT_SERVICE, hit["id"], blob)
@@ -180,7 +188,7 @@ def switch(target: str, *, st=None, folder: Path | None = None, running=running_
     _put_checked(st, secret.SLOT_SERVICE, mine["id"], old)      # save the live login back into its own slot
     now_who = identity.who(old)                                     # review r2: its keys follow the login (a re-login's new token)
     if now_who is not None and not set(now_who.keys) <= set(mine["who"]):
-        mine["who"] = sorted(set(mine["who"]) | set(now_who.keys))[:6]
+        mine["who"] = _merge_keys(mine["who"], now_who.keys)
         _save(slots, folder)
     new = st.get(secret.SLOT_SERVICE, chosen.slot_id)
     if not new:
