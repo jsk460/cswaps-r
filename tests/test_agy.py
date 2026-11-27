@@ -164,6 +164,25 @@ class AgyServiceTest(unittest.TestCase):
             service.add_current(st=st, folder=self.folder)
         self.assertEqual((self.folder / "slots.json").read_text(encoding="utf-8"), "{broken")
 
+    def test_entry_without_id_is_an_error_not_dropped(self):
+        st = FakeStore(A1)
+        service.add_current(st=st, folder=self.folder)
+        (self.folder / "slots.json").write_text('{"slots": [{"who": ["x"]}]}', encoding="utf-8")
+        with self.assertRaises(service.AgyError):
+            service.add_current(st=st, folder=self.folder)
+
+    def test_relogin_keys_follow_on_save_back(self):
+        st = FakeStore(A1)
+        a = service.add_current(st=st, folder=self.folder)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = B1
+        service.add_current(st=st, folder=self.folder)
+        service.switch("1", st=st, folder=self.folder, running=idle)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = login("111", "a@example.com", "rtA2")   # A logs in again: new token
+        service.switch("2", st=st, folder=self.folder, running=idle)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = json.dumps({"token": {"refresh_token": "rtA2"}}).encode()
+        rows = service.rows(st=st, folder=self.folder)
+        self.assertEqual([r.slot_id for r in rows if r.active], [a.slot_id])
+
     def test_no_live_login_refused(self):
         st = FakeStore(A1)
         service.add_current(st=st, folder=self.folder)

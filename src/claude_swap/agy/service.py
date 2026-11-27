@@ -54,10 +54,11 @@ def _load(folder: Path | None) -> list[dict]:
         raise AgyError(f"The agy slot list ({f}) is damaged; nothing was changed.")
     out = []
     for s in data["slots"]:
-        if isinstance(s, dict) and isinstance(s.get("id"), str):
-            who = s.get("who")
-            who = [who] if isinstance(who, str) else [w for w in who if isinstance(w, str)] if isinstance(who, list) else []
-            out.append({"id": s["id"], "who": who, "label": str(s.get("label") or ""), "added_at": float(s.get("added_at") or 0)})
+        if not isinstance(s, dict) or not isinstance(s.get("id"), str) or not s["id"]:
+            raise AgyError(f"The agy slot list ({f}) has a damaged entry; nothing was changed.")   # review r2: never drop one silently
+        who = s.get("who")
+        who = [who] if isinstance(who, str) else [w for w in who if isinstance(w, str)] if isinstance(who, list) else []
+        out.append({"id": s["id"], "who": who, "label": str(s.get("label") or ""), "added_at": float(s.get("added_at") or 0)})
     return sorted(out, key=lambda s: (s["added_at"], s["id"]))
 
 
@@ -177,6 +178,10 @@ def switch(target: str, *, st=None, folder: Path | None = None, running=running_
     if mine["id"] == chosen.slot_id:
         return Row(chosen.number, chosen.slot_id, chosen.label, True)
     _put_checked(st, secret.SLOT_SERVICE, mine["id"], old)      # save the live login back into its own slot
+    now_who = identity.who(old)                                     # review r2: its keys follow the login (a re-login's new token)
+    if now_who is not None and not set(now_who.keys) <= set(mine["who"]):
+        mine["who"] = sorted(set(mine["who"]) | set(now_who.keys))[:6]
+        _save(slots, folder)
     new = st.get(secret.SLOT_SERVICE, chosen.slot_id)
     if not new:
         raise AgyError("The stored copy of that account is missing; nothing was switched.")
