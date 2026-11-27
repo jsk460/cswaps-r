@@ -41,14 +41,23 @@ def _meta_file(folder: Path | None) -> Path:
 
 
 def _load(folder: Path | None) -> list[dict]:
-    try:
-        data = json.loads(_meta_file(folder).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    """The slots, oldest first. No file = none yet; a file that cannot be read is an error (never treated as empty,
+    or the next save would drop every slot)."""
+    f = _meta_file(folder)
+    if not f.exists():
         return []
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise AgyError(f"The agy slot list ({f}) cannot be read; nothing was changed.") from None
+    if not isinstance(data, dict) or not isinstance(data.get("slots"), list):
+        raise AgyError(f"The agy slot list ({f}) is damaged; nothing was changed.")
     out = []
-    for s in data.get("slots", []) if isinstance(data, dict) else []:
-        if isinstance(s, dict) and isinstance(s.get("id"), str) and isinstance(s.get("who"), str):
-            out.append({"id": s["id"], "who": s["who"], "label": str(s.get("label") or ""), "added_at": float(s.get("added_at") or 0)})
+    for s in data["slots"]:
+        if isinstance(s, dict) and isinstance(s.get("id"), str):
+            who = s.get("who")
+            who = [who] if isinstance(who, str) else [w for w in who if isinstance(w, str)] if isinstance(who, list) else []
+            out.append({"id": s["id"], "who": who, "label": str(s.get("label") or ""), "added_at": float(s.get("added_at") or 0)})
     return sorted(out, key=lambda s: (s["added_at"], s["id"]))
 
 
@@ -85,11 +94,13 @@ def _live(st) -> bytes | None:
     return st.get(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)
 
 
+def _hits(slots: list[dict], who) -> list[dict]:
+    return [] if who is None else [s for s in slots if set(s["who"]) & set(who.keys)]
+
+
 def _match(slots: list[dict], who) -> dict | None:
-    """The ONE slot this identity is; None when none or several (never guess)."""
-    if who is None:
-        return None
-    hits = [s for s in slots if s["who"] == who.key]
+    """The ONE slot this identity is (any of its keys); None when none or several (never guess)."""
+    hits = _hits(slots, who)
     return hits[0] if len(hits) == 1 else None
 
 
@@ -102,7 +113,7 @@ def rows(*, st=None, folder: Path | None = None) -> list[Row]:
         who = False
     out = []
     for i, s in enumerate(slots, start=1):
-        active = None if who is False else (who is not None and s["who"] == who.key)
+        active = None if who is False else (who is not None and bool(set(s["who"]) & set(who.keys)))
         out.append(Row(i, s["id"], s["label"], active))
     return out
 
@@ -118,12 +129,14 @@ def add_current(*, st=None, folder: Path | None = None) -> Row:
     slots = _load(folder)
     hit = _match(slots, who)
     if hit is None:
-        if any(s["who"] == who.key for s in slots):
+        if _hits(slots, who):
             raise AgyError("This login matches more than one stored slot; remove the extra one first.")
-        hit = {"id": _rand.token_hex(6), "who": who.key, "label": who.email, "added_at": time.time()}
+        hit = {"id": _rand.token_hex(6), "who": list(who.keys), "label": who.email, "added_at": time.time()}
         slots.append(hit)
-    elif who.email and not hit["label"]:
-        hit["label"] = who.email
+    else:
+        hit["who"] = sorted(set(hit["who"]) | set(who.keys))[:6]
+        if who.email and not hit["label"]:
+            hit["label"] = who.email
     _put_checked(st, secret.SLOT_SERVICE, hit["id"], blob)
     _save(slots, folder)
     n = next(i for i, s in enumerate(_load(folder), start=1) if s["id"] == hit["id"])
@@ -154,14 +167,16 @@ def switch(target: str, *, st=None, folder: Path | None = None, running=running_
     slots = _load(folder)
     chosen = resolve(target, rows(st=st, folder=folder))
     old = _live(st)
-    who = identity.who(old)
-    if old is not None:
-        mine = _match(slots, who)
-        if mine is None:
-            raise AgyError("The live agy login is not stored (or cannot be told which one it is), so a switch would lose it. Run `cswaps agy add` first.")
-        if mine["id"] == chosen.slot_id:
-            return Row(chosen.number, chosen.slot_id, chosen.label, True)
-        _put_checked(st, secret.SLOT_SERVICE, mine["id"], old)      # save the live login back into its own slot
+    if old is None:
+        # no login in the OS store: agy may be signed out, or keeping its login in its own file — a switch here could not be
+        # told to take effect, so it is refused (log in with agy, then switch)
+        raise AgyError("There is no live agy login in the system store, so nothing was switched. Log in with agy first.")
+    mine = _match(slots, identity.who(old))
+    if mine is None:
+        raise AgyError("The live agy login is not stored (or cannot be told which one it is), so a switch would lose it. Run `cswaps agy add` first.")
+    if mine["id"] == chosen.slot_id:
+        return Row(chosen.number, chosen.slot_id, chosen.label, True)
+    _put_checked(st, secret.SLOT_SERVICE, mine["id"], old)      # save the live login back into its own slot
     new = st.get(secret.SLOT_SERVICE, chosen.slot_id)
     if not new:
         raise AgyError("The stored copy of that account is missing; nothing was switched.")
@@ -170,12 +185,14 @@ def switch(target: str, *, st=None, folder: Path | None = None, running=running_
         if st.get(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT) != new:
             raise AgyError("The live agy login did not read back the same.")
     except (secret.SecretError, AgyError):
-        if old is not None:
-            try:
-                st.put(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT, old)
-            except secret.SecretError:
-                raise AgyError("The switch failed and the old login could not be put back; it is still kept in its slot — switch to it again.") from None
-        raise AgyError("The switch failed; the previous agy login was put back.") from None
+        try:
+            st.put(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT, old)
+            back = st.get(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT) == old
+        except secret.SecretError:
+            back = False
+        if not back:
+            raise AgyError("The switch failed and the old login could NOT be restored; it is still kept in its slot — switch to it again.") from None
+        raise AgyError("The switch failed; the previous agy login was restored.") from None
     return Row(chosen.number, chosen.slot_id, chosen.label, True)
 
 

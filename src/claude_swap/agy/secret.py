@@ -8,6 +8,7 @@ Windows: advapi32 CredReadW / CredWriteW (Generic), the bytes copied as they are
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 
@@ -20,6 +21,7 @@ _NOT_FOUND = 44
 _TIMEOUT = 8.0
 _LINE = 4096 - 64
 WIN_BLOB_MAX = 2560
+_PLAIN = re.compile(rb"[A-Za-z0-9+/=:._-]{1,4000}")
 
 
 class SecretError(Exception):
@@ -54,7 +56,12 @@ class MacStore:
 
     def put(self, service: str, account: str, value: bytes) -> None:
         q = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
-        line = f"add-generic-password -U -a {q(account)} -s {q(service)} -X {value.hex()}\n"
+        # agy's keyring library writes "go-keyring-base64:<base64>" through `-w` on this same stdin line, so a value of
+        # those characters goes the same way (no growth); anything else goes as hex (-X). Never argv.
+        if _PLAIN.fullmatch(value):
+            line = f"add-generic-password -U -a {q(account)} -s {q(service)} -w {q(value.decode('ascii'))}\n"
+        else:
+            line = f"add-generic-password -U -a {q(account)} -s {q(service)} -X {value.hex()}\n"
         if len(line.encode("utf-8")) > _LINE:
             raise SecretError("login too long for the keychain line")
         try:

@@ -16,8 +16,12 @@ _PREFIX = b"go-keyring-base64:"
 
 @dataclass(frozen=True)
 class Who:
-    key: str          # "sub:<digest>" or "rt:<digest>"
+    keys: tuple       # ("sub:<digest>", "rt:<digest>") — whichever the login carries; a slot matches on ANY of them
     email: str
+
+    @property
+    def key(self) -> str:
+        return self.keys[0]
 
 
 def _decode(blob: bytes):
@@ -72,14 +76,15 @@ def who(blob: bytes | None) -> Who | None:
     data = _decode(blob)
     if data is None:
         return None
+    keys, email = [], ""
     idt = _find(data, "id_token")
     if idt:
         c = _claims(idt)
         iss, sub = c.get("iss"), c.get("sub")
         if isinstance(iss, str) and isinstance(sub, str) and iss and sub:
+            keys.append("sub:" + _digest(iss, sub))
             email = c.get("email") if isinstance(c.get("email"), str) else ""
-            return Who("sub:" + _digest(iss, sub), email)
     rt = _find(data, "refresh_token")
     if rt:
-        return Who("rt:" + _digest(rt), "")
-    return None
+        keys.append("rt:" + _digest(rt))
+    return Who(tuple(keys), email) if keys else None

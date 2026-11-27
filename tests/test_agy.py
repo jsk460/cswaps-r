@@ -156,6 +156,39 @@ class AgyServiceTest(unittest.TestCase):
         rt_only = json.dumps({"refresh_token": "zz"}).encode()
         self.assertTrue(identity.who(rt_only).key.startswith("rt:"))
 
+    def test_damaged_slot_list_is_never_overwritten(self):
+        st = FakeStore(A1)
+        service.add_current(st=st, folder=self.folder)
+        (self.folder / "slots.json").write_text("{broken", encoding="utf-8")
+        with self.assertRaises(service.AgyError):
+            service.add_current(st=st, folder=self.folder)
+        self.assertEqual((self.folder / "slots.json").read_text(encoding="utf-8"), "{broken")
+
+    def test_no_live_login_refused(self):
+        st = FakeStore(A1)
+        service.add_current(st=st, folder=self.folder)
+        st.d.pop((secret.LIVE_SERVICE, secret.LIVE_ACCOUNT))
+        with self.assertRaises(service.AgyError):
+            service.switch("1", st=st, folder=self.folder, running=idle)
+        self.assertIsNone(st.live)
+
+    def test_restore_failure_says_so(self):
+        st = FakeStore(A1)
+        service.add_current(st=st, folder=self.folder)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = B1
+        service.add_current(st=st, folder=self.folder)
+        st.fail_put.add((secret.LIVE_SERVICE, secret.LIVE_ACCOUNT))
+        with self.assertRaises(service.AgyError) as cm:
+            service.switch("1", st=st, folder=self.folder, running=idle)
+        self.assertIn("NOT be restored", str(cm.exception))
+
+    def test_renewed_without_id_token_still_matches(self):
+        st = FakeStore(A1)
+        a = service.add_current(st=st, folder=self.folder)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = json.dumps({"token": {"access_token": "n", "refresh_token": "rtA"}}).encode()
+        rows = service.rows(st=st, folder=self.folder)
+        self.assertEqual([(r.slot_id, r.active) for r in rows], [(a.slot_id, True)])
+
     def test_running_agy_parse(self):
         class R:
             returncode = 0
@@ -179,16 +212,27 @@ class MacStoreTest(unittest.TestCase):
         def run(argv, **kw):
             seen.append((argv, kw.get("input")))
             return R()
-        secret.MacStore(run=run).put("cswaps-agy", "abc", b"SECRET")
+        secret.MacStore(run=run).put("cswaps-agy", "abc", b'{"SECRET": 1}')
         argv, inp = seen[0]
         self.assertEqual(argv, ["/usr/bin/security", "-i"])
         self.assertNotIn("SECRET", " ".join(argv))
-        self.assertIn(b"SECRET".hex().encode(), inp)
+        self.assertIn(b'{"SECRET": 1}'.hex().encode(), inp)
+
+    def test_plain_value_goes_as_w_on_stdin(self):
+        seen = []
+
+        class R:
+            returncode = 0
+            stdout = b""
+        secret.MacStore(run=lambda argv, **kw: (seen.append((argv, kw.get("input"))), R())[1]).put("s", "a", b"go-keyring-base64:" + b"QUJD" * 700)
+        argv, inp = seen[0]
+        self.assertEqual(argv, ["/usr/bin/security", "-i"])
+        self.assertIn(b' -w "go-keyring-base64:QUJD', inp)
 
     def test_too_long_is_refused_not_put_in_argv(self):
         called = []
         with self.assertRaises(secret.SecretError):
-            secret.MacStore(run=lambda *a, **k: called.append(a)).put("s", "a", b"x" * 3000)
+            secret.MacStore(run=lambda *a, **k: called.append(a)).put("s", "a", b"!" * 3000)
         self.assertEqual(called, [])
 
     def test_hex_output_of_binary_is_refused(self):
