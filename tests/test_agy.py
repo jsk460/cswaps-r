@@ -1,0 +1,203 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from claude_swap.agy import identity, secret, service  # noqa: E402
+import base64  # noqa: E402
+
+
+def jwt(claims):
+    b = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+    return f"{b({'alg': 'none'})}.{b(claims)}.sig"
+
+
+def login(sub, email, rt, access="a"):
+    return json.dumps({"token": {"access_token": access, "refresh_token": rt, "id_token": jwt({"iss": "https://accounts.google.com", "sub": sub, "email": email})}}).encode()
+
+
+class FakeStore:
+    def __init__(self, live=None):
+        self.d = {}
+        if live is not None:
+            self.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = live
+        self.fail_put = set()
+
+    def get(self, s, a):
+        return self.d.get((s, a))
+
+    def put(self, s, a, v):
+        if (s, a) in self.fail_put:
+            raise secret.SecretError("refused")
+        self.d[(s, a)] = bytes(v)
+
+    def delete(self, s, a):
+        self.d.pop((s, a), None)
+
+    @property
+    def live(self):
+        return self.d.get((secret.LIVE_SERVICE, secret.LIVE_ACCOUNT))
+
+
+A1 = login("111", "a@example.com", "rtA")
+A2 = login("111", "a@example.com", "rtA", access="renewed")   # same account, tokens renewed
+B1 = login("222", "b@example.com", "rtB")
+idle = lambda: []
+
+
+class AgyServiceTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_add_two_and_switch_back_and_forth(self):
+        st = FakeStore(A1)
+        a = service.add_current(st=st, folder=self.folder)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = B1      # the owner logs in to B with agy
+        b = service.add_current(st=st, folder=self.folder)
+        self.assertNotEqual(a.slot_id, b.slot_id)
+        rows = service.rows(st=st, folder=self.folder)
+        self.assertEqual([(r.number, r.label, r.active) for r in rows], [(1, "a@example.com", False), (2, "b@example.com", True)])
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = login("222", "b@example.com", "rtB", access="renewed")
+        service.switch("1", st=st, folder=self.folder, running=idle)
+        self.assertEqual(st.live, A1)
+        # B's renewed login was saved back into B's slot before the switch
+        self.assertIn(b"renewed", st.get(secret.SLOT_SERVICE, b.slot_id))
+        service.switch(b.slot_id, st=st, folder=self.folder, running=idle)
+        self.assertIn(b"renewed", st.live)
+
+    def test_renewed_live_saves_back_into_its_slot(self):
+        st = FakeStore(A1)
+        a = service.add_current(st=st, folder=self.folder)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = B1
+        service.add_current(st=st, folder=self.folder)
+        service.switch("1", st=st, folder=self.folder, running=idle)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = A2
+        service.switch("2", st=st, folder=self.folder, running=idle)
+        self.assertEqual(st.get(secret.SLOT_SERVICE, a.slot_id), A2)
+
+    def test_unstored_live_is_never_lost(self):
+        st = FakeStore(A1)
+        service.add_current(st=st, folder=self.folder)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = B1          # B logged in, not stored
+        with self.assertRaises(service.AgyError):
+            service.switch("1", st=st, folder=self.folder, running=idle)
+        self.assertEqual(st.live, B1)
+
+    def test_unknown_identity_refused(self):
+        st = FakeStore(b"not json at all")
+        with self.assertRaises(service.AgyError):
+            service.add_current(st=st, folder=self.folder)
+
+    def test_refused_while_agy_runs_or_unknown(self):
+        st = FakeStore(A1)
+        service.add_current(st=st, folder=self.folder)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = B1
+        service.add_current(st=st, folder=self.folder)
+        for running in (lambda: [123], lambda: None):
+            with self.assertRaises(service.AgyError):
+                service.switch("1", st=st, folder=self.folder, running=running)
+            self.assertEqual(st.live, B1)
+
+    def test_failed_live_write_puts_the_old_back(self):
+        st = FakeStore(A1)
+        service.add_current(st=st, folder=self.folder)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = B1
+        service.add_current(st=st, folder=self.folder)
+
+        class Flaky(FakeStore):
+            pass
+        orig_put = st.put
+        calls = {"n": 0}
+
+        def put(s, a, v):
+            if (s, a) == (secret.LIVE_SERVICE, secret.LIVE_ACCOUNT):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    st.d[(s, a)] = b"half"          # a write that lands wrong
+                    return
+            orig_put(s, a, v)
+        st.put = put
+        with self.assertRaises(service.AgyError):
+            service.switch("1", st=st, folder=self.folder, running=idle)
+        self.assertEqual(st.live, B1)
+
+    def test_remove_keeps_live_and_ids_are_stable(self):
+        st = FakeStore(A1)
+        a = service.add_current(st=st, folder=self.folder)
+        st.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = B1
+        b = service.add_current(st=st, folder=self.folder)
+        service.remove(a.slot_id, st=st, folder=self.folder)
+        rows = service.rows(st=st, folder=self.folder)
+        self.assertEqual([(r.number, r.slot_id) for r in rows], [(1, b.slot_id)])
+        self.assertEqual(st.live, B1)
+        self.assertIsNone(st.get(secret.SLOT_SERVICE, a.slot_id))
+
+    def test_slot_file_has_no_secret(self):
+        st = FakeStore(A1)
+        service.add_current(st=st, folder=self.folder)
+        text = (self.folder / "slots.json").read_text(encoding="utf-8")
+        for s in ("rtA", "access_token", "111"):
+            self.assertNotIn(s, text)
+
+    def test_identity_prefers_sub_and_survives_renewal(self):
+        self.assertEqual(identity.who(A1).key, identity.who(A2).key)
+        self.assertNotEqual(identity.who(A1).key, identity.who(B1).key)
+        enc = b"go-keyring-base64:" + base64.b64encode(A1)
+        self.assertEqual(identity.who(enc).key, identity.who(A1).key)
+        rt_only = json.dumps({"refresh_token": "zz"}).encode()
+        self.assertTrue(identity.who(rt_only).key.startswith("rt:"))
+
+    def test_running_agy_parse(self):
+        class R:
+            returncode = 0
+            stdout = "  10 /Users/x/.local/bin/agy\n  11 /bin/zsh\n  12 agy\n"
+        with mock.patch.object(service.sys, "platform", "darwin"):
+            self.assertEqual(service.running_agy(run=lambda *a, **k: R(), me=12), [10])
+        class F:
+            returncode = 1
+            stdout = ""
+        self.assertIsNone(service.running_agy(run=lambda *a, **k: F()))
+
+
+class MacStoreTest(unittest.TestCase):
+    def test_write_goes_through_stdin_never_argv(self):
+        seen = []
+
+        class R:
+            returncode = 0
+            stdout = b""
+
+        def run(argv, **kw):
+            seen.append((argv, kw.get("input")))
+            return R()
+        secret.MacStore(run=run).put("cswaps-agy", "abc", b"SECRET")
+        argv, inp = seen[0]
+        self.assertEqual(argv, ["/usr/bin/security", "-i"])
+        self.assertNotIn("SECRET", " ".join(argv))
+        self.assertIn(b"SECRET".hex().encode(), inp)
+
+    def test_too_long_is_refused_not_put_in_argv(self):
+        called = []
+        with self.assertRaises(secret.SecretError):
+            secret.MacStore(run=lambda *a, **k: called.append(a)).put("s", "a", b"x" * 3000)
+        self.assertEqual(called, [])
+
+    def test_hex_output_of_binary_is_refused(self):
+        class R:
+            returncode = 0
+            stdout = (bytes(range(0, 40)).hex() + "\n").encode()
+        with self.assertRaises(secret.SecretError):
+            secret.MacStore(run=lambda *a, **k: R()).get("s", "a")
+
+
+if __name__ == "__main__":
+    unittest.main()

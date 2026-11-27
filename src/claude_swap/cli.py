@@ -1330,6 +1330,10 @@ def main() -> None:
         from claude_swap.codex.cli import run as _codex_run
 
         sys.exit(_codex_run(argv[1:]))
+    if argv and argv[0] == "agy":
+        from claude_swap.agy.cli import run as _agy_run
+
+        sys.exit(_agy_run(argv[1:]))
 
     # Bare `cswaps` in an interactive terminal opens the TUI dashboard (like
     # lazygit/k9s). TTY-gated on both ends so scripts and pipes keep getting
