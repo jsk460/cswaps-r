@@ -282,12 +282,28 @@ class LiveFileTest(unittest.TestCase):
         self.st.put(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT, keyring_form)            # no store item: goes to the file
         self.assertEqual(self.path.read_bytes(), fa)
         self.assertEqual(self.st.get(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT), fa)
-        self.inner.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = keyring_form        # a store item: written in agy's form
+        self.inner.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = keyring_form        # a store item in agy's form: written in that form
         self.st.put(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT, fa)
         self.assertEqual(self.inner.live, keyring_form)
-        self.st.put("cswaps-agy", "slot", fa)                                           # slots hold the plain-character form too
-        self.assertEqual(self.inner.d[("cswaps-agy", "slot")], keyring_form)
+        self.inner.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = fa                  # a store item holding the bytes as they are (Windows): stays so
+        self.st.put(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT, filelogin("c@example.com", "rtC"))
+        self.assertEqual(self.inner.live, filelogin("c@example.com", "rtC"))
+        self.st.put("cswaps-agy", "slot", fa)                                           # slots: raw bytes with a non-macOS store (Windows)
+        self.assertEqual(self.inner.d[("cswaps-agy", "slot")], fa)
         self.assertEqual(self.st.get("cswaps-agy", "slot"), fa)
+
+        class FakeMac(secret.MacStore):
+            def __init__(self):
+                self.d = {}
+
+            def get(self, s, a):
+                return self.d.get((s, a))
+
+            def put(self, s, a, v):
+                self.d[(s, a)] = v
+        m = FakeMac()
+        secret.LiveFileFallback(m, self.path).put("cswaps-agy", "slot", fa)             # macOS: the plain-character form
+        self.assertEqual(m.d[("cswaps-agy", "slot")], keyring_form)
 
     def test_switch_from_a_store_saved_slot_into_the_file(self):
         fa, fb = filelogin("a@example.com", "rtA"), filelogin("b@example.com", "rtB")

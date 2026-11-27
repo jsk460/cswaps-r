@@ -215,8 +215,12 @@ class LiveFileFallback:
 
     def put(self, service: str, account: str, value: bytes) -> None:
         value = canonical(value)
-        if not self._is_live(service, account) or self._in.get(service, account) is not None:
-            return self._in.put(service, account, _as_store_form(value))
+        current = self._in.get(service, account)
+        if not self._is_live(service, account) or current is not None:
+            # a live item keeps the form it has now (agy reads it back its own way); stored copies use the plain-character
+            # form on macOS only (`security -w`, no hex growth) — Windows keeps the bytes as they are (2560-byte limit)
+            wrap = current.startswith(_B64) if (current is not None and self._is_live(service, account)) else isinstance(self._in, MacStore)
+            return self._in.put(service, account, _as_store_form(value) if wrap else value)
         tmp = None
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
