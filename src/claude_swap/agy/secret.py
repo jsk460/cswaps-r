@@ -8,13 +8,17 @@ Windows: advapi32 CredReadW / CredWriteW (Generic), the bytes copied as they are
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from claude_swap import spawn
+from claude_swap.fsutil import replace_with_retry
 
 LIVE_SERVICE, LIVE_ACCOUNT = "gemini", "antigravity"
 SLOT_SERVICE = "cswaps-agy"
@@ -160,11 +164,35 @@ def live_file() -> Path:
     return Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
 
 
+_B64 = b"go-keyring-base64:"
+
+
+def canonical(value: bytes | None) -> bytes | None:
+    """A login as plain JSON bytes. The OS store holds agy's \"go-keyring-base64:<base64>\" form, agy's token file holds the
+    JSON itself; every caller above this layer sees (and compares) the JSON. Anything that is not that form is left alone."""
+    if value and value.startswith(_B64):
+        try:
+            return base64.b64decode(value[len(_B64):], validate=True)
+        except ValueError:
+            return value
+    return value
+
+
+def _as_store_form(value: bytes) -> bytes:
+    """JSON -> agy's keyring form (plain characters: goes through `security -w` with no hex growth); other bytes unchanged."""
+    try:
+        ok = isinstance(json.loads(value.decode("utf-8")), dict)
+    except (UnicodeDecodeError, ValueError):
+        ok = False
+    return _B64 + base64.b64encode(value) if ok else value
+
+
 class LiveFileFallback:
     """The live agy login is the OS-store item when there is one, else agy's own token file. Everything else (the stored
     copies) stays in the OS store. Read: store first, file second (agy's own order). Write: where the live login is now
     (a store item stays in the store, no item means the file) — never both, so agy keeps reading the same place.
-    The file is replaced whole (temp file next to it, owner-only, then renamed); values are never printed."""
+    The file is replaced whole (a fresh owner-only temp file next to it, then renamed, retried past Windows sharing
+    locks); values are never printed. Callers see the login as plain JSON in both places (see canonical())."""
 
     def __init__(self, inner, path: Path | None = None):
         self._in = inner
@@ -176,29 +204,37 @@ class LiveFileFallback:
     def get(self, service: str, account: str) -> bytes | None:
         value = self._in.get(service, account)
         if value is not None or not self._is_live(service, account):
-            return value
+            return canonical(value)
         try:
             data = self._path.read_bytes()
         except FileNotFoundError:
             return None
         except OSError:
             raise SecretError("agy's token file could not be read") from None
-        return data or None
+        return canonical(data) if data else None
 
     def put(self, service: str, account: str, value: bytes) -> None:
+        value = canonical(value)
         if not self._is_live(service, account) or self._in.get(service, account) is not None:
-            return self._in.put(service, account, value)
+            return self._in.put(service, account, _as_store_form(value))
+        tmp = None
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_name(self._path.name + ".cswaps-tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            fd, tmp = tempfile.mkstemp(prefix=self._path.name + ".", suffix=".cswaps-tmp", dir=self._path.parent)   # owner-only
             with os.fdopen(fd, "wb") as f:
                 f.write(value)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, self._path)
+            replace_with_retry(tmp, self._path)
+            tmp = None
         except OSError:
             raise SecretError("agy's token file could not be written") from None
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def delete(self, service: str, account: str) -> None:
         return self._in.delete(service, account)     # the live login is never deleted by cswaps; only stored copies

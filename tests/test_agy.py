@@ -274,12 +274,54 @@ class LiveFileTest(unittest.TestCase):
             self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         self.assertEqual([p.name for p in self.path.parent.iterdir()], [self.path.name])   # no temp file left
 
+    def test_both_forms_cross_between_store_and_file(self):
+        # review r1 P0: a login saved from the keychain's go-keyring form must land in the file as plain JSON, and back
+        fa = filelogin("a@example.com", "rtA")
+        keyring_form = b"go-keyring-base64:" + base64.b64encode(fa)
+        self.assertEqual(secret.canonical(keyring_form), fa)
+        self.st.put(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT, keyring_form)            # no store item: goes to the file
+        self.assertEqual(self.path.read_bytes(), fa)
+        self.assertEqual(self.st.get(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT), fa)
+        self.inner.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = keyring_form        # a store item: written in agy's form
+        self.st.put(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT, fa)
+        self.assertEqual(self.inner.live, keyring_form)
+        self.st.put("cswaps-agy", "slot", fa)                                           # slots hold the plain-character form too
+        self.assertEqual(self.inner.d[("cswaps-agy", "slot")], keyring_form)
+        self.assertEqual(self.st.get("cswaps-agy", "slot"), fa)
+
+    def test_switch_from_a_store_saved_slot_into_the_file(self):
+        fa, fb = filelogin("a@example.com", "rtA"), filelogin("b@example.com", "rtB")
+        self.inner.d[("cswaps-agy", "old")] = b"go-keyring-base64:" + base64.b64encode(fa)      # a slot made when the login lived in the store
+        self.folder.mkdir()
+        (self.folder / "slots.json").write_text(json.dumps({"slots": [{"id": "old", "who": [identity.who(fa).keys[0]], "label": "a@example.com", "added_at": 1}]}), encoding="utf-8")
+        self.path.write_bytes(fb)
+        service.add_current(st=self.st, folder=self.folder)
+        service.switch("1", st=self.st, folder=self.folder, running=idle)
+        self.assertEqual(json.loads(self.path.read_text())["id_token_email"], "a@example.com")       # valid JSON, not the keyring form
+
+    def test_a_failed_replace_leaves_no_temp_file(self):
+        self.path.write_bytes(filelogin("a@example.com", "rtA"))
+        with mock.patch("claude_swap.agy.secret.replace_with_retry", side_effect=OSError("locked")):
+            with self.assertRaises(secret.SecretError):
+                self.st.put(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT, filelogin("b@example.com", "rtB"))
+        self.assertEqual([p.name for p in self.path.parent.iterdir()], [self.path.name])
+
+    def test_a_large_login_still_fits_the_store_line(self):
+        big = json.dumps({"token": {"refresh_token": "r" * 1500, "access_token": "a" * 800}}).encode()      # ~2.3 KB
+        seen = []
+
+        class R:
+            returncode = 0
+            stdout = b""
+        secret.MacStore(run=lambda argv, **kw: (seen.append(kw.get("input")), R())[1]).put("s", "a", secret._as_store_form(big))
+        self.assertIn(b' -w "go-keyring-base64:', seen[0])                               # plain characters, no hex doubling
+
     def test_a_store_item_wins_and_is_written_in_place(self):
         self.path.write_bytes(filelogin("f@example.com", "rtF"))
         self.inner.d[(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT)] = A1
         self.assertEqual(self.st.get(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT), A1)
         self.st.put(secret.LIVE_SERVICE, secret.LIVE_ACCOUNT, B1)
-        self.assertEqual(self.inner.live, B1)
+        self.assertEqual(secret.canonical(self.inner.live), B1)
         self.assertEqual(self.path.read_bytes(), filelogin("f@example.com", "rtF"))      # the file was not touched
 
     def test_no_item_and_no_file_is_no_login(self):
@@ -296,7 +338,7 @@ class LiveFileTest(unittest.TestCase):
         service.add_current(st=self.st, folder=self.folder)
         self.path.write_bytes(fb)
         service.add_current(st=self.st, folder=self.folder)
-        with mock.patch.object(secret.os, "replace", side_effect=OSError("denied")):
+        with mock.patch("claude_swap.agy.secret.replace_with_retry", side_effect=OSError("denied")):
             with self.assertRaises(service.AgyError):
                 service.switch("1", st=self.st, folder=self.folder, running=idle)
         self.assertEqual(self.path.read_bytes(), fb)
